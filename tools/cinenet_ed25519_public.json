@@ -1,0 +1,7 @@
+{
+  "algorithm": "Ed25519",
+  "product": "CINENET_STUDIO",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAvc3qGP5/z18bVxWZ2spvO24DEQlIpMWoGmtUNE8BDwk=\n-----END PUBLIC KEY-----\n",
+  "public_key_raw_base64": "vc3qGP5/z18bVxWZ2spvO24DEQlIpMWoGmtUNE8BDwk=",
+  "created_at": "2026-12-11T11:35:07.887185+00:00"
+}

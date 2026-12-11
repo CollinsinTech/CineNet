@@ -1,0 +1,38 @@
+﻿venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+build/
+dist/
+outputs/
+datasets/
+archive/
+checkpoints/
+
+*.pth
+*.pt
+*.ckpt
+*.log
+*.tmp
+*.bak
+*.backup
+
+.DS_Store
+Thumbs.db
+
+tools/cinenet_ed25519_private.key
+
+# Private signing keys
+*.key
+
+# Generated exports and temporary files
+cinenet_studio/exports/
+_tmp_*
+camera_dump.txt
+
+# Local backups
+*.bak
+*.backup
+
+cinenet_studio/*.backup

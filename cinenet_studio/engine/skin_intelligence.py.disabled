@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import mediapipe as mp
+from pathlib import Path
+
+
+class SkinIntelligence:
+    """Individual face-referenced, full-body skin detection."""
+
+    def __init__(self, strength=1.0, feather=1.0):
+        self.strength = float(np.clip(strength, 0.0, 1.0))
+        self.feather = float(np.clip(feather, 0.0, 2.0))
+
+        self.root = Path(__file__).resolve().parents[2]
+        self.face_model = self.root / "models/face/face_detection_yunet.onnx"
+        self.pose_model = self.root / "models/pose/pose_landmarker_lite.task"
+
+        self.face_detector = None
+        self.pose_detector = None
+        self.last_references = []
+
+        if self.face_model.exists():
+            self.face_detector = cv2.FaceDetectorYN.create(
+                str(self.face_model), "", (320, 320),
+                0.55, 0.3, 5000
+            )
+
+        if self.pose_model.exists():
+            options = mp.tasks.vision.PoseLandmarkerOptions(
+                base_options=mp.tasks.BaseOptions(
+                    model_asset_path=str(self.pose_model)
+                ),
+                running_mode=mp.tasks.vision.RunningMode.IMAGE,
+                num_poses=4,
+                min_pose_detection_confidence=0.35,
+                min_pose_presence_confidence=0.35,
+                output_segmentation_masks=True
+            )
+            self.pose_detector = (
+                mp.tasks.vision.PoseLandmarker.create_from_options(options)
+            )
+
+    def close(self):
+        if self.pose_detector is not None:
+            self.pose_detector.close()
+            self.pose_detector = None
+
+    def detect(self, frame, subject_mask=None):
+        if frame is None or frame.size == 0:
+            return None
+
+        h, w = frame.shape[:2]
+
+        if self.face_detector is None or self.pose_detector is None:
+            return np.zeros((h, w), dtype=np.float32)
+
+        self.face_detector.setInputSize((w, h))
+        _, faces = self.face_detector.detect(frame)
+
+        if faces is None or len(faces) == 0:
+            self.last_references = []
+            return np.zeros((h, w), dtype=np.float32)
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        ycc = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+
+        image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=rgb
+        )
+        pose_result = self.pose_detector.detect(image)
+
+        if not pose_result.segmentation_masks:
+            self.last_references = []
+            return np.zeros((h, w), dtype=np.float32)
+
+        person_masks = []
+        for item in pose_result.segmentation_masks:
+            mask = item.numpy_view()
+            mask = cv2.resize(
+                mask.astype(np.float32),
+                (w, h),
+                interpolation=cv2.INTER_LINEAR
+            )
+            person_masks.append(np.clip(mask, 0.0, 1.0))
+
+        references = []
+        assigned = set()
+
+        # Match each face to its own person segmentation mask.
+        for face in faces:
+            x, y, fw, fh = map(int, face[:4])
+
+            cx = int(x + fw * 0.5)
+            cy = int(y + fh * 0.5)
+
+            scores = []
+            for mask in person_masks:
+                xa, xb = max(0, cx - 3), min(w, cx + 4)
+                ya, yb = max(0, cy - 3), min(h, cy + 4)
+                scores.append(
+                    float(mask[ya:yb, xa:xb].mean())
+                    if xa < xb and ya < yb else 0.0
+                )
+
+            order = np.argsort(scores)[::-1]
+            person_index = next(
+                (
+                    int(index) for index in order
+                    if int(index) not in assigned
+                    and scores[index] > 0.15
+                ),
+                None
+            )
+
+            if person_index is None:
+                continue
+
+            # Sample the central face region, avoiding outer hair boundaries.
+            x1 = max(0, x + int(fw * 0.20))
+            x2 = min(w, x + int(fw * 0.80))
+            y1 = max(0, y + int(fh * 0.25))
+            y2 = min(h, y + int(fh * 0.75))
+
+            patch = ycc[y1:y2, x1:x2]
+            if patch.size == 0:
+                continue
+
+            pixels = patch.reshape(-1, 3).astype(np.float32)
+            valid = (
+                (pixels[:, 0] >= 25)
+                & (pixels[:, 0] <= 225)
+            )
+
+            if np.count_nonzero(valid) < 20:
+                continue
+
+            reference = np.median(
+                pixels[valid, 1:3], axis=0
+            )
+            face_luminance = float(
+                np.median(pixels[valid, 0])
+            )
+
+            references.append({
+                "person_index": person_index,
+                "chroma": reference,
+                "luminance": face_luminance
+            })
+            assigned.add(person_index)
+
+        self.last_references = [
+            item["chroma"].copy() for item in references
+        ]
+
+        if not references:
+            return np.zeros((h, w), dtype=np.float32)
+
+        chroma = ycc[:, :, 1:3].astype(np.float32)
+        pixel_luminance = ycc[:, :, 0].astype(np.float32)
+
+        # Normalize the RVM matte.
+        if subject_mask is None:
+            rvm = np.ones((h, w), dtype=np.float32)
+        else:
+            if subject_mask.ndim == 3:
+                subject_mask = subject_mask[:, :, 0]
+
+            if subject_mask.shape[:2] != (h, w):
+                subject_mask = cv2.resize(
+                    subject_mask.astype(np.float32),
+                    (w, h),
+                    interpolation=cv2.INTER_LINEAR
+                )
+
+            rvm = subject_mask.astype(np.float32)
+            if rvm.max() > 1.0:
+                rvm /= 255.0
+            rvm = np.clip(rvm, 0.0, 1.0)
+
+        skin = np.zeros((h, w), dtype=np.float32)
+        allowed = np.zeros((h, w), dtype=np.float32)
+
+        for item in references:
+            person = person_masks[item["person_index"]]
+            reference = item["chroma"]
+            face_y = item["luminance"]
+
+            distance = np.sqrt(
+                ((chroma[:, :, 0] - reference[0]) / 18.0) ** 2
+                + ((chroma[:, :, 1] - reference[1]) / 18.0) ** 2
+            )
+
+            chroma_score = np.clip(
+                (1.35 - distance) / 0.45, 0.0, 1.0
+            )
+
+            minimum_y = max(18.0, face_y * 0.48)
+            luminance_score = np.clip(
+                (pixel_luminance - minimum_y) / 18.0,
+                0.0, 1.0
+            )
+
+            candidate = (
+                chroma_score
+                * luminance_score
+                * person
+                * rvm
+            )
+
+            skin = np.maximum(skin, candidate)
+            allowed = np.maximum(
+                allowed, person * rvm
+            )
+
+        # Feather lightly, then enforce the foreground boundary again.
+        if self.feather > 0:
+            skin = cv2.GaussianBlur(
+                skin, (0, 0), self.feather
+            )
+
+        skin = np.minimum(skin, allowed)
+
+        return np.clip(
+            skin * self.strength, 0.0, 1.0
+        ).astype(np.float32)
